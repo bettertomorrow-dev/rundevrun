@@ -80,6 +80,21 @@ affected consumer once in dependency order. Stopped consumers stay stopped.
 A consumer failure is reported in the recovering service's status and log.
 Consumers that depend on that failed replacement are skipped.
 
+On macOS, set `recover_supervisor = true` on services that should recover if
+their supervisor disappears. A LaunchAgent in the logged-in user's GUI session
+watches opted-in runs. Each state directory gets its own agent. `up` loads it
+for the current login session. The option requires macOS and an active GUI
+session.
+
+The agent records when it detected the loss and whether the original launcher
+was still alive, when its identity could be verified. The original command
+and port reservation are reused after verified cleanup. Recovery uses the
+service's restart delay, retry limit and stable interval. A replacement must
+pass the existing readiness gate before it resumes serving. Recovery skips
+builds and lifecycle hooks. With `restart = "never"`, the agent records the
+failure and releases the port after verified cleanup. `down`, `restart`, and
+`switch` revoke recovery for the run they stop.
+
 Snapshot build URLs require one unambiguous declared route prefix per dependency;
 multiple prefixes for the same dependency are rejected before snapshot build.
 Local and live routing still support multiple prefixes.
@@ -220,7 +235,7 @@ Corrupt or uncertain state fails closed; application data must live elsewhere.
 - Acquire instance locks in ID order, then run spawn gates, then the registry
   lock. Never hold the registry lock during builds, hooks, or readiness waits.
 - Persist authorization and process identity before allowing project code to run.
-  Supervisors survive CLI exit and do not automatically restart crashed services.
+  Supervisors survive CLI exit. Restart policies apply to opted-in services.
 - Verify PID, kernel start identity, process group, session, and boot identity
   before signalling. Never kill a process just because it owns a port.
 - Readiness requires verified process and listener ownership on loopback.

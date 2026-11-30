@@ -32,6 +32,7 @@ type Routing struct {
 	Domain string `toml:"domain"`
 }
 type Service struct {
+	RecoverSupervisor  bool              `toml:"recover_supervisor"`
 	Restart            string            `toml:"restart"`
 	RestartDelay       string            `toml:"restart_delay"`
 	RestartMaxDelay    string            `toml:"restart_max_delay"`

@@ -176,6 +176,13 @@ func writeServiceList(b *strings.Builder, e envelope, color bool) {
 				when = " at " + row.LastExit.Time.Local().Format(time.RFC3339)
 			}
 			fmt.Fprintf(b, "  Last exit: %s%s\n", singleLine(row.LastExit.String()), when)
+			if alive := row.LastExit.LauncherAlive; alive != nil {
+				if *alive {
+					b.WriteString("  Launcher was alive at detection.\n")
+				} else {
+					b.WriteString("  Launcher had exited at detection.\n")
+				}
+			}
 			if row.State == "failed" && row.LogPaths["application"] != "" {
 				fmt.Fprintf(b, "  Log: %s\n", singleLine(row.LogPaths["application"]))
 			}
