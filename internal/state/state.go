@@ -153,9 +153,13 @@ func (e Exit) String() string {
 	return e.Reason
 }
 
+const (
+	RecoveryWaiting    = "waiting"
+	RecoveryAuthorized = "authorized"
+)
+
 type SupervisorRecovery struct {
-	Pending    bool      `json:"pending,omitempty"`
-	Authorized bool      `json:"authorized,omitempty"`
+	Phase      string    `json:"phase,omitempty"`
 	Attempts   int       `json:"attempts,omitempty"`
 	ReadySince time.Time `json:"ready_since,omitzero"`
 }
@@ -601,7 +605,7 @@ func (s *Store) Inspect(i Instance) (string, error) {
 		}
 		return "", err
 	}
-	if m.Launch.RecoverSupervisor && r.Recovery != nil && r.Recovery.Pending && i.Intent != nil && i.Intent.Phase == "started" {
+	if m.Launch.RecoverSupervisor && r.Recovery != nil && (r.Recovery.Phase == RecoveryWaiting || r.Recovery.Phase == RecoveryAuthorized) && i.Intent != nil && i.Intent.Phase == "started" {
 		return "restarting", nil
 	}
 	live, err := runLive(r)

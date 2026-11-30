@@ -14,31 +14,13 @@ import (
 	"github.com/bettertomorrow-dev/rundevrun/internal/state"
 )
 
-func (r *Runner) hookUpdate(projectID, id string, fn func(*state.Instance) error) error {
-	return r.Store.Update(func(reg *state.Registry) error {
-		p, e := reg.Project(projectID)
-		if e != nil {
-			return e
-		}
-		i, ok := p.Instances[id]
-		if !ok {
-			return os.ErrNotExist
-		}
-		if e = fn(&i); e != nil {
-			return e
-		}
-		p.Instances[id] = i
-		return reg.SetProject(projectID, p)
-	})
-}
-
 func (r *Runner) runHook(ctx context.Context, projectID string, manifest state.Manifest, name, reason, oldWorktree, newWorktree, operationID string) error {
 	command := manifest.StopContract.Hooks[name]
 	if command == "" {
 		return nil
 	}
 	h := &state.HookIntent{RunID: manifest.RunID, OperationID: operationID, Name: name, Phase: "started", Reason: reason, OldWorktree: oldWorktree, NewWorktree: newWorktree}
-	if e := r.hookUpdate(projectID, manifest.InstanceID, func(i *state.Instance) error {
+	if e := r.updateInstance(projectID, manifest.InstanceID, func(i *state.Instance) error {
 		if i.Hook != nil && i.Hook.Phase != "completed" && strings.HasSuffix(i.Hook.Name, "_stop") && !(r.RetryHooks && i.Hook.RunID == manifest.RunID && i.Hook.Name == name) {
 			return &Error{"HOOK_FAILED", fmt.Errorf("previous hook %s is %s; explicit retry required", i.Hook.Name, i.Hook.Phase)}
 		}
@@ -84,7 +66,7 @@ func (r *Runner) runHook(ctx context.Context, projectID string, manifest state.M
 		return e
 	}
 	persist := func(child procid.Ref) error {
-		return r.hookUpdate(projectID, manifest.InstanceID, func(i *state.Instance) error {
+		return r.updateInstance(projectID, manifest.InstanceID, func(i *state.Instance) error {
 			if i.Hook == nil || i.Hook.OperationID != operationID || i.Hook.Name != name {
 				return errors.New("hook journal changed")
 			}
@@ -93,7 +75,7 @@ func (r *Runner) runHook(ctx context.Context, projectID string, manifest state.M
 		})
 	}
 	persistMembers := func(members []procid.Ref) error {
-		return r.hookUpdate(projectID, manifest.InstanceID, func(i *state.Instance) error {
+		return r.updateInstance(projectID, manifest.InstanceID, func(i *state.Instance) error {
 			if i.Hook == nil || i.Hook.OperationID != operationID || i.Hook.Name != name {
 				return errors.New("hook journal changed")
 			}
@@ -108,7 +90,7 @@ func (r *Runner) runHook(ctx context.Context, projectID string, manifest state.M
 	if hookErr != nil {
 		phase = "failed"
 	}
-	journalErr := r.hookUpdate(projectID, manifest.InstanceID, func(i *state.Instance) error {
+	journalErr := r.updateInstance(projectID, manifest.InstanceID, func(i *state.Instance) error {
 		if i.Hook == nil || i.Hook.OperationID != operationID || i.Hook.Name != name {
 			return errors.New("hook journal changed")
 		}
@@ -182,7 +164,7 @@ func (r *Runner) recoverHook(ctx context.Context, projectID, id, reason, newWork
 		}
 	}
 	if h.Phase == "started" {
-		if e = r.hookUpdate(projectID, id, func(i *state.Instance) error {
+		if e = r.updateInstance(projectID, id, func(i *state.Instance) error {
 			if i.Hook == nil || i.Hook.OperationID != h.OperationID || i.Hook.Name != h.Name {
 				return errors.New("hook journal changed")
 			}
@@ -199,7 +181,7 @@ func (r *Runner) recoverHook(ctx context.Context, projectID, id, reason, newWork
 	}
 	if r.SkipStopHooks && strings.HasSuffix(h.Name, "_stop") {
 
-		return r.hookUpdate(projectID, id, func(i *state.Instance) error {
+		return r.updateInstance(projectID, id, func(i *state.Instance) error {
 			if i.Hook == nil || i.Hook.OperationID != h.OperationID || i.Hook.Name != h.Name {
 				return errors.New("hook journal changed")
 			}

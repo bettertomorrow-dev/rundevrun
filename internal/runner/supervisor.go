@@ -19,15 +19,7 @@ import (
 	"github.com/bettertomorrow-dev/rundevrun/internal/state"
 )
 
-func Supervise(root, runID string) error {
-	return supervise(root, runID, false)
-}
-
-func RecoverSupervisor(root, runID string) error {
-	return supervise(root, runID, true)
-}
-
-func supervise(root, runID string, recovering bool) (result error) {
+func Supervise(root, runID string, recovering bool) (result error) {
 	ctx, cancel := signalContext()
 	defer cancel()
 	store := &state.Store{Root: root}
@@ -62,13 +54,13 @@ func supervise(root, runID string, recovering bool) (result error) {
 		if err != nil {
 			return err
 		}
-		if !instance.RecoverSupervisor || !manifest.Launch.RecoverSupervisor || instance.Intent.Phase != "started" || previous.Recovery == nil || !previous.Recovery.Pending || !previous.Recovery.Authorized {
+		if !instance.RecoverSupervisor || !manifest.Launch.RecoverSupervisor || instance.Intent.Phase != "started" || previous.Recovery == nil || previous.Recovery.Phase != state.RecoveryAuthorized {
 			return errors.New("supervisor recovery authorization revoked")
 		}
 		if live, err := procid.Check(previous.Supervisor); err != nil || live {
 			return errors.Join(errors.New("previous supervisor is still active or unverifiable"), err)
 		}
-		previous.Recovery.Pending, previous.Recovery.Authorized = false, false
+		previous.Recovery.Phase = ""
 		previous.Recovery.Attempts++
 		previous.Recovery.ReadySince = time.Time{}
 		record.Recovery = previous.Recovery

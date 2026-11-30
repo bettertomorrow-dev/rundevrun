@@ -457,6 +457,24 @@ func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string)
 	return r.finishRunUnderGate(ctx, projectID, id, runID, false)
 }
 
+func (r *Runner) updateInstance(projectID, id string, fn func(*state.Instance) error) error {
+	return r.Store.Update(func(reg *state.Registry) error {
+		p, e := reg.Project(projectID)
+		if e != nil {
+			return e
+		}
+		i, ok := p.Instances[id]
+		if !ok {
+			return os.ErrNotExist
+		}
+		if e = fn(&i); e != nil {
+			return e
+		}
+		p.Instances[id] = i
+		return reg.SetProject(projectID, p)
+	})
+}
+
 func (r *Runner) finishRunUnderGate(ctx context.Context, projectID, id, runID string, preserveFailure bool) error {
 	reg, err := r.Store.Read()
 	if err != nil {
@@ -478,18 +496,12 @@ func (r *Runner) finishRunUnderGate(ctx context.Context, projectID, id, runID st
 		return &Error{"STATE_CORRUPT", errors.New("manifest instance mismatch")}
 	}
 	if manifest.Launch.RecoverSupervisor && i.Intent != nil && i.Intent.Phase == "started" {
-		err := r.Store.Update(func(reg *state.Registry) error {
-			project, err := reg.Project(projectID)
-			if err != nil {
-				return err
-			}
-			instance := project.Instances[id]
+		err := r.updateInstance(projectID, id, func(instance *state.Instance) error {
 			if instance.RunID != runID || instance.Intent == nil || instance.Intent.Phase != "started" {
 				return errors.New("run changed during stop")
 			}
 			instance.Intent.Phase = "stopping"
-			project.Instances[id] = instance
-			return reg.SetProject(projectID, project)
+			return nil
 		})
 		if err != nil {
 			return err

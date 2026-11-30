@@ -65,14 +65,7 @@ func wantsSupervisor(i state.Instance) bool {
 }
 
 func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapshot state.Instance) error {
-	m, err := r.Store.ReadManifest(snapshot.RunID)
-	if err != nil {
-		return err
-	}
-	if !m.Launch.RecoverSupervisor || m.InstanceID != snapshot.ID || m.RunID != snapshot.RunID {
-		return nil
-	}
-	record, err := r.Store.ReadRun(m.RunID)
+	record, err := r.Store.ReadRun(snapshot.RunID)
 	if err != nil {
 		return err
 	}
@@ -96,7 +89,14 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 		return err
 	}
 	instance := project.Instances[snapshot.ID]
-	if instance.RunID != m.RunID || !wantsSupervisor(instance) || instance.Intent.OperationID != m.OperationID {
+	if instance.RunID != snapshot.RunID || !wantsSupervisor(instance) {
+		return nil
+	}
+	m, err := r.Store.ReadManifest(instance.RunID)
+	if err != nil {
+		return err
+	}
+	if !m.Launch.RecoverSupervisor || m.InstanceID != instance.ID || m.RunID != instance.RunID || instance.Intent.OperationID != m.OperationID {
 		return nil
 	}
 	if m.Launch.Port != 0 && instance.Reservations[m.RunID] != m.Launch.Port {
@@ -123,6 +123,9 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 	if err := validateDetachedRun(record); err != nil {
 		return err
 	}
+	if phase := record.Recovery.Phase; phase != "" && phase != state.RecoveryWaiting && phase != state.RecoveryAuthorized {
+		return errors.New("invalid supervisor recovery phase")
+	}
 	policy := m.Launch.Restart
 	if !validRestartPolicy(policy) {
 		return errors.New("invalid supervisor recovery policy")
@@ -130,7 +133,7 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 	now := time.Now().UTC()
 	terminal := func(reason string, release bool) error {
 		record.State, record.ErrorMessage = "failed", reason
-		record.Recovery.Pending, record.Recovery.Authorized = false, false
+		record.Recovery.Phase = ""
 		if record.LastExit != nil {
 			record.LastExit.Reason += "; " + reason
 		}
@@ -142,7 +145,7 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 		}
 		return nil
 	}
-	if !record.Recovery.Pending {
+	if record.Recovery.Phase == "" {
 		if !record.Recovery.ReadySince.IsZero() && now.Sub(record.Recovery.ReadySince) >= policy.StableAfter {
 			record.Recovery.Attempts = 0
 		}
@@ -153,7 +156,7 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 			}
 		}
 		record.State = "restarting"
-		record.Recovery.Pending = true
+		record.Recovery.Phase = state.RecoveryWaiting
 		if err := r.writeRecovery(m.RunID, record); err != nil {
 			return err
 		}
@@ -185,7 +188,7 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	record.Recovery.Authorized = true
+	record.Recovery.Phase = state.RecoveryAuthorized
 	if err := r.writeRecovery(m.RunID, record); err != nil {
 		return err
 	}
@@ -199,7 +202,7 @@ func (r *Runner) recoverSupervisor(ctx context.Context, projectID string, snapsh
 		}
 		defer gate.Close()
 		latest, readErr := r.Store.ReadRun(m.RunID)
-		if readErr != nil || latest.Supervisor != record.Supervisor || latest.Recovery == nil || !latest.Recovery.Pending {
+		if readErr != nil || latest.Supervisor != record.Supervisor || latest.Recovery == nil || latest.Recovery.Phase != state.RecoveryAuthorized {
 			return errors.Join(err, readErr)
 		}
 		return errors.Join(err, terminal("replacement supervisor could not start", true))
