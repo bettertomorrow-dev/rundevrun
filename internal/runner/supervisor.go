@@ -19,7 +19,7 @@ import (
 	"github.com/bettertomorrow-dev/rundevrun/internal/state"
 )
 
-func Supervise(root, runID string) (result error) {
+func Supervise(root, runID string, recovering bool) (result error) {
 	ctx, cancel := signalContext()
 	defer cancel()
 	store := &state.Store{Root: root}
@@ -45,14 +45,37 @@ func Supervise(root, runID string) (result error) {
 		return err
 	}
 	instance, ok := project.Instances[manifest.InstanceID]
-	if !ok || instance.Intent == nil || instance.Intent.RunID != runID || instance.Intent.OperationID != manifest.OperationID || instance.Intent.Phase != "spawning" {
+	if !ok || instance.Intent == nil || instance.Intent.RunID != runID || instance.Intent.OperationID != manifest.OperationID || instance.RunID != runID {
 		return errors.New("spawn authorization revoked")
+	}
+	var record state.RunRecord
+	if recovering {
+		previous, err := store.ReadRun(runID)
+		if err != nil {
+			return err
+		}
+		if !instance.RecoverSupervisor || !manifest.Launch.RecoverSupervisor || instance.Intent.Phase != "started" || previous.Recovery == nil || previous.Recovery.Phase != state.RecoveryAuthorized {
+			return errors.New("supervisor recovery authorization revoked")
+		}
+		if live, err := procid.Check(previous.Supervisor); err != nil || live {
+			return errors.Join(errors.New("previous supervisor is still active or unverifiable"), err)
+		}
+		previous.Recovery.Phase = ""
+		previous.Recovery.Attempts++
+		previous.Recovery.ReadySince = time.Time{}
+		record.Recovery = previous.Recovery
+		record.Restarts = previous.Restarts + 1
+		record.LastExit = previous.LastExit
+	} else if instance.Intent.Phase != "spawning" {
+		return errors.New("spawn authorization revoked")
+	} else if manifest.Launch.RecoverSupervisor {
+		record.Recovery = &state.SupervisorRecovery{}
 	}
 	self, err := procid.Observe(os.Getpid())
 	if err != nil {
 		return err
 	}
-	record := state.RunRecord{Claim: "accepted", Supervisor: self, State: "starting"}
+	record.Claim, record.Supervisor, record.State = "accepted", self, "starting"
 	write := func() error {
 		lock, err := store.LockRunWriter(runID)
 		if err != nil {
@@ -97,7 +120,7 @@ func Supervise(root, runID string) (result error) {
 	if err != nil {
 		return err
 	}
-	if policy != nil && (policy.Delay <= 0 || policy.MaxDelay < policy.Delay || policy.MaxAttempts <= 0 || policy.StableAfter <= 0 || policy.ReadyTimeout <= 0) {
+	if policy != nil && !validRestartPolicy(policy) {
 		return errors.New("invalid restart policy in launch contract")
 	}
 	var attempts int
@@ -242,6 +265,11 @@ func lockRetry(ctx context.Context, store *state.Store, manifest state.Manifest,
 		}
 	}
 	return nil, nil, ctx.Err()
+}
+
+func validRestartPolicy(policy *state.RestartPolicy) bool {
+	return policy != nil && (policy.Mode == "never" || policy.Mode == "always" || policy.Mode == "on-failure") &&
+		policy.Delay > 0 && policy.MaxDelay >= policy.Delay && policy.MaxAttempts > 0 && policy.StableAfter > 0 && policy.ReadyTimeout > 0
 }
 
 func shouldRestart(policy state.RestartPolicy, exit state.Exit) bool {
@@ -408,6 +436,9 @@ func superviseLoop(ctx context.Context, m state.Manifest, record *state.RunRecor
 				stateName = "ready"
 			}
 			record.State = stateName
+			if record.Recovery != nil && record.Recovery.ReadySince.IsZero() {
+				record.Recovery.ReadySince = time.Now().UTC()
+			}
 			if err := write(); err != nil {
 				return state.Exit{}, err
 			}
