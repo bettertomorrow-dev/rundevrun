@@ -80,7 +80,7 @@ build = "grep -Fx 'Starting worker from project...' progress.log"
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(binary, "up", "worker")
+	cmd := exec.Command(binary, "up")
 	cmd.Stderr = progress
 	out, runErr := cmd.Output()
 	if err := progress.Close(); err != nil {
@@ -1065,7 +1065,7 @@ func TestLifecyclePlanAndSingleServiceGrammar(t *testing.T) {
 			t.Fatalf("rundevrun %v: exit=%d stdout=%q stderr=%q, want %q", tc.args, code, out.String(), errOut.String(), tc.want)
 		}
 	}
-	if _, code = invoke(t, "up", "--dry-run", "--json"); code != 2 {
+	if _, code = invoke(t, "restart", "--dry-run", "--json"); code != 2 {
 		t.Fatalf("missing service exit=%d", code)
 	}
 	if e, code = invoke(t, "down", "--all", "--json"); code != 0 || len(e.Results) != 1 {

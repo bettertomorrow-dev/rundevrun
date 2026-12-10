@@ -118,6 +118,9 @@ func writeResult(out, errOut io.Writer, e envelope, asJSON bool) int {
 			}
 		}
 		for _, err := range e.Errors {
+			if e.Command == "up" && err.Code == "USAGE" && len(err.Candidates) > 0 && colorEnabled(errOut) {
+				err.Message = upServiceChoiceMessage(err.Candidates, true)
+			}
 			if e.Command == "switch" && err.InstanceID != "" {
 				fmt.Fprintf(errOut, "rundevrun: %s: %s: %s\n", e.instanceLabel(err.InstanceID), err.Code, err.Message)
 			} else if lifecycle && err.InstanceID != "" {
@@ -203,6 +206,14 @@ func terminalSymbol(symbol, code string, color bool) string {
 		return "\x1b[" + code + "m" + symbol + "\x1b[0m"
 	}
 	return symbol
+}
+
+func upServiceChoiceMessage(services []string, color bool) string {
+	names := make([]string, len(services))
+	for i, service := range services {
+		names[i] = terminalSymbol(service, "36", color)
+	}
+	return fmt.Sprintf("Which services would you like to start?\nChoose from %s, or pass %s of these names to start them together.", strings.Join(names, ", "), terminalSymbol("all", "36", color))
 }
 
 func writeLifecycleTable(out io.Writer, e envelope) error {

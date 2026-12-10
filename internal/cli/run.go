@@ -27,7 +27,8 @@ Discovery and registration:
   rundevrun config migrate-state  Stop legacy processes and migrate registrations.
   rundevrun config external [path] [--file PATH]
                                   Show the external config path, or import a config there.
-  rundevrun up <service...>       Build and start services and their dependencies.
+  rundevrun up [service...]      Build and start services and their dependencies.
+                                  With no names, start the sole service or list the choices.
   rundevrun down [service...]     Stop services; without names, select this worktree.
   rundevrun down --all            Select services across all registered projects.
   rundevrun restart <service...> Restart selected services; start missing dependencies.

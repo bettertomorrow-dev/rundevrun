@@ -236,7 +236,18 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		return
 	}
 	store := &state.Store{Root: root}
+	prepareMigration := func(apply bool) bool {
+		err := statemigration.Prepare(ctx, store, apply, errOut)
+		if errors.Is(err, statemigration.ErrRequired) {
+			e.fail("STATE_MIGRATION_REQUIRED", err.Error(), "rundevrun "+statemigration.Command)
+		} else if err != nil {
+			failError(e, err)
+		}
+		return err == nil
+	}
 	var applyMigration bool
+	var upProject *discovery.Project
+	var upWorktree *discovery.Worktree
 	switch e.Command {
 	case statemigration.Command:
 		if !validArity(args, 2, 2, e) {
@@ -252,9 +263,25 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		}
 		applyMigration = true
 	case "up", "down", "restart":
-		if e.Command != "down" && len(args) < 2 {
+		if e.Command == "restart" && len(args) < 2 {
 			e.fail("USAGE", "missing service selector", "see rundevrun --help")
 			return
+		}
+		if e.Command == "up" && len(args) == 1 {
+			if opts.project != "" && !prepareMigration(false) {
+				return
+			}
+			upProject, upWorktree = discoverForUp(store, opts, e)
+			if upProject == nil {
+				return
+			}
+			services := sortedKeys(upWorktree.Config.Services)
+			if len(services) != 1 {
+				e.fail("USAGE", upServiceChoiceMessage(services, false))
+				e.Errors[len(e.Errors)-1].Candidates = services
+				return
+			}
+			args = append(args, services...)
 		}
 		applyMigration = !opts.dryRun
 	case "proxy status", "proxy reload", "proxy stop", "proxy abort":
@@ -263,15 +290,8 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		}
 		applyMigration = e.Command == "proxy stop" && !opts.dryRun
 	}
-	if e.Command != "config external" {
-		if err := statemigration.Prepare(ctx, store, applyMigration, errOut); err != nil {
-			if errors.Is(err, statemigration.ErrRequired) {
-				e.fail("STATE_MIGRATION_REQUIRED", err.Error(), "rundevrun "+statemigration.Command)
-			} else {
-				failError(e, err)
-			}
-			return
-		}
+	if e.Command != "config external" && !prepareMigration(applyMigration) {
+		return
 	}
 	switch e.Command {
 	case statemigration.Command:
@@ -344,7 +364,7 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		if e.Command == "logs" {
 			logsCommand(ctx, store, args[1], opts, e, out)
 		} else {
-			lifecycleCommand(ctx, store, args[1:], opts, e)
+			lifecycleCommand(ctx, store, args[1:], opts, e, upProject, upWorktree)
 		}
 	case "register":
 		if !validArity(args, 1, 2, e) {
@@ -1189,7 +1209,7 @@ func mustProjectInstances(store *state.Store, id string, e *envelope) map[string
 	return p.Instances
 }
 
-func lifecycleCommand(ctx context.Context, store *state.Store, services []string, opts options, e *envelope) {
+func lifecycleCommand(ctx context.Context, store *state.Store, services []string, opts options, e *envelope, d *discovery.Project, w *discovery.Worktree) {
 	if opts.all {
 		selections, revision, err := runner.AllDownSelections(store)
 		if err != nil {
@@ -1248,11 +1268,20 @@ func lifecycleCommand(ctx context.Context, store *state.Store, services []string
 		seen[service] = true
 	}
 	requireConfig := e.Command != "down"
-	var d *discovery.Project
-	var w *discovery.Worktree
 	var candidate *state.Registry
 	if e.Command == "up" {
-		d, w, candidate = discoverForUp(store, opts, e)
+		if d == nil {
+			d, w = discoverForUp(store, opts, e)
+		}
+		if d == nil {
+			return
+		}
+		var err error
+		candidate, err = registerForUp(store, d, opts.dryRun)
+		if err != nil {
+			failError(e, err)
+			return
+		}
 	} else {
 		d, w = resolveCommandSelection(store, opts, requireConfig, e)
 	}
@@ -1363,11 +1392,11 @@ func lifecycleCommand(ctx context.Context, store *state.Store, services []string
 	}
 }
 
-func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Project, *discovery.Worktree, *state.Registry) {
+func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Project, *discovery.Worktree) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		failError(e, err)
-		return nil, nil, nil
+		return nil, nil
 	}
 	var p *discovery.Project
 	if opts.project == "" {
@@ -1376,11 +1405,11 @@ func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Pr
 		reg, readErr := store.Read()
 		if readErr != nil {
 			failError(e, readErr)
-			return nil, nil, nil
+			return nil, nil
 		}
 		saved := selectProject(reg, opts.project, e)
 		if saved == nil {
-			return nil, nil, nil
+			return nil, nil
 		}
 		roots := []string{cwd, saved.Root}
 		for _, old := range saved.Worktrees {
@@ -1402,14 +1431,14 @@ func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Pr
 	}
 	if err != nil && p == nil {
 		failError(e, err)
-		return nil, nil, nil
+		return nil, nil
 	}
 	selector := opts.worktree
 	if selector == "" {
 		canonical, err := filepath.EvalSymlinks(cwd)
 		if err != nil {
 			failError(e, err)
-			return nil, nil, nil
+			return nil, nil
 		}
 		for _, candidate := range p.Worktrees {
 			if within(canonical, candidate.Root) && len(candidate.Root) > len(selector) {
@@ -1419,14 +1448,18 @@ func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Pr
 	}
 	if selector == "" {
 		e.fail("USAGE", "outside the selected project, specify --worktree")
-		return nil, nil, nil
+		return nil, nil
 	}
 	w, err := discovery.Resolve(p, selector)
 	if err != nil {
 		failError(e, err)
-		return nil, nil, nil
+		return nil, nil
 	}
 	e.Scope = scope{Project: p.ID, Worktree: w.ID}
+	return p, w
+}
+
+func registerForUp(store *state.Store, p *discovery.Project, dryRun bool) (*state.Registry, error) {
 	merge := func(reg *state.Registry) error {
 		saved, err := reg.Project(p.ID)
 		alreadyRegistered := err == nil
@@ -1452,22 +1485,14 @@ func discoverForUp(store *state.Store, opts options, e *envelope) (*discovery.Pr
 		}
 		return nil
 	}
-	if opts.dryRun {
+	if dryRun {
 		reg, err := store.Read()
 		if err == nil {
 			err = merge(&reg)
 		}
-		if err != nil {
-			failError(e, err)
-			return nil, nil, nil
-		}
-		return p, w, &reg
+		return &reg, err
 	}
-	if err := store.Update(merge); err != nil {
-		failError(e, err)
-		return nil, nil, nil
-	}
-	return p, w, nil
+	return nil, store.Update(merge)
 }
 
 func setGraphPlan(ctx context.Context, store *state.Store, action string, selections []runner.Selection, cascade bool, revision uint64, e *envelope) {
