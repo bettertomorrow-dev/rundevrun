@@ -236,6 +236,15 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		return
 	}
 	store := &state.Store{Root: root}
+	prepareMigration := func(apply bool) bool {
+		err := statemigration.Prepare(ctx, store, apply, errOut)
+		if errors.Is(err, statemigration.ErrRequired) {
+			e.fail("STATE_MIGRATION_REQUIRED", err.Error(), "rundevrun "+statemigration.Command)
+		} else if err != nil {
+			failError(e, err)
+		}
+		return err == nil
+	}
 	var applyMigration bool
 	var upProject *discovery.Project
 	var upWorktree *discovery.Worktree
@@ -259,6 +268,9 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 			return
 		}
 		if e.Command == "up" && len(args) == 1 {
+			if opts.project != "" && !prepareMigration(false) {
+				return
+			}
 			upProject, upWorktree = discoverForUp(store, opts, e)
 			if upProject == nil {
 				return
@@ -278,15 +290,8 @@ func execute(ctx context.Context, args []string, opts options, e *envelope, out,
 		}
 		applyMigration = e.Command == "proxy stop" && !opts.dryRun
 	}
-	if e.Command != "config external" {
-		if err := statemigration.Prepare(ctx, store, applyMigration, errOut); err != nil {
-			if errors.Is(err, statemigration.ErrRequired) {
-				e.fail("STATE_MIGRATION_REQUIRED", err.Error(), "rundevrun "+statemigration.Command)
-			} else {
-				failError(e, err)
-			}
-			return
-		}
+	if e.Command != "config external" && !prepareMigration(applyMigration) {
+		return
 	}
 	switch e.Command {
 	case statemigration.Command:

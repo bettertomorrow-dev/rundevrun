@@ -70,6 +70,10 @@ func TestProxyStopMigratesLegacyState(t *testing.T) {
 		len(e.Errors) != 1 || !strings.Contains(e.Errors[0].Message, "rundevrun config migrate-state") {
 		t.Fatalf("dry-run should report pending migration: %d %+v", code, e)
 	}
+	if e, code := invoke(t, "up", "--project", "legacy", "--json"); code != 2 ||
+		len(e.Errors) != 1 || e.Errors[0].Code != "STATE_MIGRATION_REQUIRED" {
+		t.Fatalf("up should report pending migration before resolving the project: %d %+v", code, e)
+	}
 	e, code := invoke(t, "proxy", "stop", "--json")
 	if code != 0 || e.Proxy == nil || e.Proxy.State != "stopped" {
 		t.Fatalf("proxy stop: %d %+v", code, e)
