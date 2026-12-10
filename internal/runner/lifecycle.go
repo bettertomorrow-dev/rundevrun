@@ -66,6 +66,11 @@ type preparedRun struct {
 }
 
 func (r *Runner) prepareLocked(ctx context.Context, projectID string, fresh *discovery.Project, current *discovery.Worktree, service string, svc config.Service, plan Plan, runID, operationID string, port int, dependencies map[string]map[string]string, bindings map[string]string) (preparedRun, error) {
+	if svc.RecoverSupervisor {
+		if err := r.ensureRecoveryAgent(ctx); err != nil {
+			return preparedRun{}, err
+		}
+	}
 	if r.OnStarting != nil {
 		r.OnStarting(service, current)
 	}
@@ -139,6 +144,22 @@ func (r *Runner) prepareLocked(ctx context.Context, projectID string, fresh *dis
 	if v, ok := svc.Health["tcp"].(bool); ok {
 		manifest.Launch.HealthTCP = v
 	}
+	startTimeout, _ := time.ParseDuration(svc.StartTimeout)
+	if v, ok := svc.Health["timeout"].(string); ok {
+		startTimeout, _ = time.ParseDuration(v)
+	}
+	if svc.RecoverSupervisor {
+		manifest.Launch.RecoverSupervisor = true
+		if parent, err := procid.Observe(os.Getppid()); err == nil {
+			manifest.Launch.Launcher = &parent
+		}
+	}
+	if svc.RecoverSupervisor || (svc.Restart != "" && svc.Restart != "never") {
+		delay, _ := time.ParseDuration(svc.RestartDelay)
+		maxDelay, _ := time.ParseDuration(svc.RestartMaxDelay)
+		stableAfter, _ := time.ParseDuration(svc.RestartStableAfter)
+		manifest.Launch.Restart = &state.RestartPolicy{Mode: svc.Restart, Delay: delay, MaxDelay: maxDelay, StableAfter: stableAfter, MaxAttempts: svc.RestartMaxAttempts, Consumers: svc.RestartConsumers, ReadyTimeout: startTimeout}
+	}
 	if err = r.Store.WriteManifest(runID, manifest); err != nil {
 		return preparedRun{}, err
 	}
@@ -180,10 +201,6 @@ func (r *Runner) prepareLocked(ctx context.Context, projectID string, fresh *dis
 		return preparedRun{}, &Error{"BUILD_FAILED", &os.PathError{Op: "build", Path: filepath.Join(runDir, "build.log"), Err: err}}
 	}
 
-	startTimeout, _ := time.ParseDuration(svc.StartTimeout)
-	if v, ok := svc.Health["timeout"].(string); ok {
-		startTimeout, _ = time.ParseDuration(v)
-	}
 	return preparedRun{projectID: projectID, plan: plan, runID: runID, manifest: manifest, timeout: startTimeout, reserved: true}, nil
 }
 
@@ -192,7 +209,6 @@ func (r *Runner) activateLocked(ctx context.Context, prepared *preparedRun) (Res
 	runID := prepared.runID
 	operationID := prepared.manifest.OperationID
 	port := prepared.manifest.Launch.Port
-	runDir := prepared.manifest.StopContract.RunDir
 	projectID := prepared.projectID
 	var err error
 	if plan.RunID != "" && plan.State != "stopped" {
@@ -215,14 +231,8 @@ func (r *Runner) activateLocked(ctx context.Context, prepared *preparedRun) (Res
 	if err = r.runHook(ctx, projectID, prepared.manifest, "before_start", reason, oldWorktree, newWorktree, operationID); err != nil {
 		return Result{}, err
 	}
-	if port != 0 {
-		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-		if err != nil {
-			return Result{}, &Error{"PORT_CONFLICT", err}
-		}
-		if err := listener.Close(); err != nil {
-			return Result{}, err
-		}
+	if err := checkPortAvailable(port); err != nil {
+		return Result{}, err
 	}
 	gate, err := r.Store.LockSpawnGates(runID)
 	if err != nil {
@@ -240,6 +250,7 @@ func (r *Runner) activateLocked(ctx context.Context, prepared *preparedRun) (Res
 		instance.Preparation = nil
 		instance.RunID = runID
 		instance.EffectiveBindings = prepared.manifest.EffectiveBindings
+		instance.RecoverSupervisor = prepared.manifest.Launch.RecoverSupervisor
 		instance.State = "starting"
 		instance.Intent = &state.Intent{OperationID: operationID, RunID: runID, Phase: "spawning"}
 		project.Instances[plan.InstanceID] = instance
@@ -252,33 +263,12 @@ func (r *Runner) activateLocked(ctx context.Context, prepared *preparedRun) (Res
 	if err = errors.Join(err, gateErr); err != nil {
 		return Result{}, err
 	}
-	binary := r.Executable
-	if binary == "" {
-		binary, err = os.Executable()
-		if err != nil {
-			return Result{}, err
-		}
-	}
-	supervisor := exec.Command(binary, "__rdr_supervisor", r.Store.Root, runID)
-	supervisor.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	log, err := openLog(filepath.Join(runDir, "supervisor.log"))
-	if err != nil {
+	if err := r.startSupervisor(runID, "__rdr_supervisor"); err != nil {
 		return Result{}, err
 	}
-	supervisor.Stdout = log.file
-	supervisor.Stderr = log.file
-	if err = supervisor.Start(); err != nil {
-		log.Close()
-		return Result{}, err
-	}
-
-	go func() { _ = supervisor.Wait() }()
-	if err = log.Close(); err != nil {
-		return Result{}, err
-	}
-	timeout := prepared.timeout
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	claimTimeout := time.NewTimer(prepared.timeout)
+	defer claimTimeout.Stop()
+	waitDeadline := claimTimeout.C
 	for {
 		record, readErr := r.Store.ReadRun(runID)
 		if readErr == nil && (record.State == "running" || record.State == "ready") {
@@ -314,17 +304,71 @@ func (r *Runner) activateLocked(ctx context.Context, prepared *preparedRun) (Res
 		}
 		if readErr == nil && record.State == "failed" {
 			message := record.ErrorMessage
+			if message == "" && record.LastExit != nil {
+				message = record.LastExit.String()
+			}
 			if message == "" {
 				message = "supervisor failed"
 			}
 			return Result{}, &Error{"PROCESS_FAILED", errors.New(message)}
 		}
+		if readErr == nil && prepared.manifest.Launch.Restart != nil && record.Claim == "accepted" {
+			live, err := procid.Check(record.Supervisor)
+			if err != nil {
+				return Result{}, &Error{"OWNERSHIP_UNKNOWN", err}
+			}
+			if !live {
+				if terminal, err := r.Store.ReadRun(runID); err == nil && terminal.State == "failed" {
+					continue
+				}
+				return Result{}, &Error{"PROCESS_FAILED", errors.New("supervisor disappeared before readiness")}
+			}
+			waitDeadline = nil
+		}
 		select {
-		case <-waitCtx.Done():
-			return Result{}, &Error{"READINESS_TIMEOUT", waitCtx.Err()}
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case <-waitDeadline:
+			return Result{}, &Error{"READINESS_TIMEOUT", context.DeadlineExceeded}
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+func checkPortAvailable(port int) error {
+	if port == 0 {
+		return nil
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return &Error{"PORT_CONFLICT", err}
+	}
+	return listener.Close()
+}
+
+func (r *Runner) startSupervisor(runID, entry string) error {
+	var err error
+	binary := r.Executable
+	if binary == "" {
+		binary, err = os.Executable()
+		if err != nil {
+			return err
+		}
+	}
+	supervisor := exec.Command(binary, entry, r.Store.Root, runID)
+	supervisor.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	log, err := openLog(filepath.Join(r.Store.Root, "runs", runID, "supervisor.log"))
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	supervisor.Stdout = log.file
+	supervisor.Stderr = log.file
+	if err = supervisor.Start(); err != nil {
+		return err
+	}
+	go func() { _ = supervisor.Wait() }()
+	return nil
 }
 
 func randomID() (string, error) {
@@ -397,15 +441,41 @@ func (r *Runner) lockSpawnGate(ctx context.Context, runID string) (*state.Locks,
 	return gate, nil
 }
 func (r *Runner) stopLocked(ctx context.Context, projectID, id, runID string) error {
+	return r.stopRun(ctx, projectID, id, runID, false)
+}
+
+func (r *Runner) stopRun(ctx context.Context, projectID, id, runID string, preserveFailure bool) error {
 	gate, err := r.lockSpawnGate(ctx, runID)
 	if err != nil {
 		return err
 	}
 	defer gate.Close()
-	return r.stopUnderGate(ctx, projectID, id, runID)
+	return r.finishRunUnderGate(ctx, projectID, id, runID, preserveFailure)
 }
 
 func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string) error {
+	return r.finishRunUnderGate(ctx, projectID, id, runID, false)
+}
+
+func (r *Runner) updateInstance(projectID, id string, fn func(*state.Instance) error) error {
+	return r.Store.Update(func(reg *state.Registry) error {
+		p, e := reg.Project(projectID)
+		if e != nil {
+			return e
+		}
+		i, ok := p.Instances[id]
+		if !ok {
+			return os.ErrNotExist
+		}
+		if e = fn(&i); e != nil {
+			return e
+		}
+		p.Instances[id] = i
+		return reg.SetProject(projectID, p)
+	})
+}
+
+func (r *Runner) finishRunUnderGate(ctx context.Context, projectID, id, runID string, preserveFailure bool) error {
 	reg, err := r.Store.Read()
 	if err != nil {
 		return err
@@ -425,6 +495,18 @@ func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string)
 	if manifest.InstanceID != id {
 		return &Error{"STATE_CORRUPT", errors.New("manifest instance mismatch")}
 	}
+	if manifest.Launch.RecoverSupervisor && i.Intent != nil && i.Intent.Phase == "started" {
+		err := r.updateInstance(projectID, id, func(instance *state.Instance) error {
+			if instance.RunID != runID || instance.Intent == nil || instance.Intent.Phase != "started" {
+				return errors.New("run changed during stop")
+			}
+			instance.Intent.Phase = "stopping"
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	record, err := r.Store.ReadRun(runID)
 	if errors.Is(err, os.ErrNotExist) {
 		if i.Intent == nil || i.Intent.RunID != runID || i.Intent.OperationID != manifest.OperationID || !((i.State == "starting" && i.Intent.Phase == "spawning") || (i.State == "stopped" && i.Intent.Phase == "stopped")) {
@@ -435,15 +517,15 @@ func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string)
 	} else {
 		if record.Claim == "accepted" && record.Child == (procid.Ref{}) {
 			sup := record.Supervisor
-			validIntent := i.Intent != nil && i.Intent.RunID == runID && i.Intent.OperationID == manifest.OperationID && ((i.State == "starting" && i.Intent.Phase == "spawning") || (i.State == "stopped" && i.Intent.Phase == "stopped"))
-			if !validIntent || (record.State != "starting" && record.State != "failed" && record.State != "stopped") || len(record.Members) != 0 || sup.PID <= 1 || sup.PGID != sup.PID || sup.SID != sup.PID || sup.Identity == "" || sup.BootID == "" {
+			validIntent := i.Intent != nil && i.Intent.RunID == runID && i.Intent.OperationID == manifest.OperationID && ((i.State == "starting" && i.Intent.Phase == "spawning") || (i.State == "stopped" && i.Intent.Phase == "stopped") || (manifest.Launch.RecoverSupervisor && (i.Intent.Phase == "started" || i.Intent.Phase == "stopping")))
+			if !validIntent || (record.State != "starting" && record.State != "failed" && record.State != "stopped" && !(manifest.Launch.RecoverSupervisor && record.State == "restarting")) || len(record.Members) != 0 || sup.PID <= 1 || sup.PGID != sup.PID || sup.SID != sup.PID || sup.Identity == "" || sup.BootID == "" {
 				return &Error{"OWNERSHIP_UNKNOWN", errors.New("incomplete unspawned claim")}
 			}
-			self, e := procid.Observe(os.Getpid())
+			currentBoot, e := procid.InCurrentBoot(sup.BootID)
 			if e != nil {
 				return &Error{"OWNERSHIP_UNKNOWN", e}
 			}
-			if sup.BootID != self.BootID {
+			if !currentBoot {
 				return &Error{"OWNERSHIP_UNKNOWN", errors.New("unspawned supervisor boot mismatch")}
 			}
 			live, e := procid.Check(sup)
@@ -480,14 +562,8 @@ func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string)
 			}
 			if !live && record.State != "stopped" && record.State != "failed" {
 
-				sup, child := record.Supervisor, record.Child
-				if sup.PID <= 1 || sup.PGID != sup.PID || sup.SID != sup.PID || sup.Identity == "" || sup.BootID == "" || child.PID <= 1 || child.PGID != child.PID || child.SID != sup.SID || child.BootID != sup.BootID || child.Identity == "" {
-					return &Error{"OWNERSHIP_UNKNOWN", errors.New("invalid dead-supervisor process ownership")}
-				}
-				for _, ref := range record.Members {
-					if ref.PID <= 1 || ref.PGID <= 1 || ref.SID != sup.SID || ref.BootID != sup.BootID || ref.Identity == "" {
-						return &Error{"OWNERSHIP_UNKNOWN", errors.New("invalid recorded session member")}
-					}
+				if err := validateDetachedRun(record); err != nil {
+					return err
 				}
 			}
 			if live {
@@ -529,25 +605,8 @@ func (r *Runner) stopUnderGate(ctx context.Context, projectID, id, runID string)
 		if err != nil {
 			return err
 		}
-		refs := append([]procid.Ref(nil), record.Members...)
-		if record.Child != (procid.Ref{}) {
-			refs = append(refs, record.Child)
-		}
-		if remaining := procid.Terminate(refs, timeout); len(remaining) > 0 {
-			return &Error{"OWNERSHIP_UNKNOWN", errors.New("child cleanup unresolved")}
-		}
-		checked := map[int]bool{}
-		if len(refs) == 0 && record.Supervisor != (procid.Ref{}) {
-			refs = append(refs, record.Supervisor)
-		}
-		for _, ref := range refs {
-			if ref == (procid.Ref{}) || checked[ref.PGID] {
-				continue
-			}
-			checked[ref.PGID] = true
-			if err := verifySessionGone(ref); err != nil {
-				return err
-			}
+		if err := terminateRunMembers(record, timeout); err != nil {
+			return err
 		}
 	}
 stopped:
@@ -564,11 +623,60 @@ stopped:
 		if i.Intent != nil {
 			i.Intent.Phase = "stopped"
 		}
+		if preserveFailure && record.State == "failed" && record.Child.PID > 0 {
+			i.State = "failed"
+			if i.Intent != nil {
+				i.Intent.Phase = "interrupted"
+			}
+		}
 		delete(i.Reservations, runID)
 		p.Instances[id] = i
 		return reg.SetProject(projectID, p)
 	})
 }
+func validateDetachedRun(record state.RunRecord) error {
+	sup, child := record.Supervisor, record.Child
+	if sup.PID <= 1 || sup.PGID != sup.PID || sup.SID != sup.PID || sup.Identity == "" || sup.BootID == "" {
+		return &Error{"OWNERSHIP_UNKNOWN", errors.New("invalid dead-supervisor process ownership")}
+	}
+	if child == (procid.Ref{}) && len(record.Members) == 0 {
+		return nil
+	}
+	if child.PID <= 1 || child.PGID != child.PID || child.SID != sup.SID || child.BootID != sup.BootID || child.Identity == "" {
+		return &Error{"OWNERSHIP_UNKNOWN", errors.New("invalid recorded child process")}
+	}
+	for _, ref := range record.Members {
+		if ref.PID <= 1 || ref.PGID <= 1 || ref.SID != sup.SID || ref.BootID != sup.BootID || ref.Identity == "" {
+			return &Error{"OWNERSHIP_UNKNOWN", errors.New("invalid recorded session member")}
+		}
+	}
+	return nil
+}
+
+func terminateRunMembers(record state.RunRecord, timeout time.Duration) error {
+	refs := append([]procid.Ref(nil), record.Members...)
+	if record.Child != (procid.Ref{}) {
+		refs = append(refs, record.Child)
+	}
+	if remaining := procid.Terminate(refs, timeout); len(remaining) > 0 {
+		return &Error{"OWNERSHIP_UNKNOWN", errors.New("child cleanup unresolved")}
+	}
+	checked := map[int]bool{}
+	if len(refs) == 0 && record.Supervisor != (procid.Ref{}) {
+		refs = append(refs, record.Supervisor)
+	}
+	for _, ref := range refs {
+		if ref == (procid.Ref{}) || checked[ref.PGID] {
+			continue
+		}
+		checked[ref.PGID] = true
+		if err := verifySessionGone(ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Runner) result(id, runID, status string) (Result, error) {
 	m, err := r.Store.ReadManifest(runID)
 	if err != nil {

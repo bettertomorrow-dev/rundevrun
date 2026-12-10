@@ -34,8 +34,15 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	if len(os.Args) == 4 && os.Args[1] == "__rdr_supervisor" {
-		if err := runner.Supervise(os.Args[2], os.Args[3]); err != nil {
+	if len(os.Args) == 3 && os.Args[1] == "__rdr_recovery_agent" {
+		if err := runner.RunRecoveryAgent(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "rundevrun recovery agent:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) == 4 && (os.Args[1] == "__rdr_supervisor" || os.Args[1] == "__rdr_supervisor_recover") {
+		if err := runner.Supervise(os.Args[2], os.Args[3], os.Args[1] == "__rdr_supervisor_recover"); err != nil {
 			fmt.Fprintln(os.Stderr, "rundevrun supervisor:", err)
 			os.Exit(1)
 		}
