@@ -26,7 +26,7 @@ The table lists service fields without the `services.<name>.` prefix.
 | service.env | optional string map | {}, valid shell variable names, no RDR_* or __RDR_* keys. |
 | service.build_timeout/start_timeout/stop_timeout/hook_timeout | optional duration strings | 5m/30s/20s/60s, positive. |
 | service.health | optional table | Exactly one method, optional timeout defaulting to start_timeout, never greater. |
-| service.hooks | optional table | Only four hook names below, nonempty command values. |
+| service.hooks | optional table | Four supported [lifecycle hooks](HOOKS.md), each with a nonempty command string. |
 | service.routes | optional table array | [], required path and dependency strings, optional boolean strip_prefix=false. |
 | service.share | optional table | HTTP only; required mode=live or snapshot; auth defaults to password, no other auth accepted. |
 | share.build, share.dir | optional nonempty strings | Both required for snapshot and forbidden for live. dir relative to cwd. |
@@ -54,7 +54,7 @@ the same gate and reports running. HTTP without a healthcheck becomes routable
 once liveness and owned loopback listener are verified, still reported running.
 HTTP checks require http
 protocol and accept status 200..299 without following redirects. TCP checks
-require a port. Hooks allow before_start, after_start, before_stop, after_stop strings only.
+require a port.
 Dependencies must exist in the configuration and be unique; static cycles fail.
 Dependency names normalized to uppercase with nonalphanumerics replaced by '_'
 must be unique. routes require HTTP and a declared HTTP dependency. Prefix paths
@@ -130,10 +130,9 @@ env files, service `env`, then computed `RDR_*` values. Configured keys cannot
 use `RDR_*` or `__RDR_*`.
 Computed values include `RDR_HOST`, `RDR_PORT`, `RDR_DIRECT_URL`, `RDR_URL`, and
 `RDR_DEP_<NORMALIZED_NAME>_*` where applicable. No automatic `PORT` mapping exists.
-Hooks also receive reason, instance, old/new worktree, and operation IDs.
-Stop hooks use the run's saved commands, cwd, environment, and bindings even if
-configuration changes. Snapshot `share.env` overrides service environment;
-its dependency URLs must use declared publication routes, not local addresses.
+See [hook environment and timing](HOOKS.md) for values specific to hooks.
+Snapshot `share.env` overrides service environment. Its dependency URLs must use
+declared publication routes.
 
 ### Shared env files across worktrees
 

@@ -109,6 +109,9 @@ rundevrun down api --json
 project commands. Use IDs from `rundevrun projects --json` and `rundevrun worktrees --json`
 when names are ambiguous.
 
+To run commands at startup or shutdown, see [service lifecycle hooks](docs/HOOKS.md),
+including the [Docker Compose example](docs/HOOKS.md#docker-compose).
+
 For repos where runner files must stay outside the checkout, import a personal
 config with `rundevrun config external --file /path/to/rundevrun.toml`. Then run `rundevrun` and
 `rundevtop` from the repo as usual. See [Shared and External setup](docs/ONBOARDING.md)
