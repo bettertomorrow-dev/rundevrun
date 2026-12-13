@@ -1,5 +1,7 @@
 @RTK.md
 
+For service hook configuration, execution order, or failure recovery, read the [lifecycle hooks reference](docs/HOOKS.md).
+
 ## Coding rules
 
 - Write as few tests as possible. Add only the minimum tests needed to verify the changed behavior.
