@@ -56,7 +56,5 @@ process shutdown. A failed `after_stop` reports an error after shutdown.
 Run `rundevrun status --json` to see the latest hook's phase and `log_path` for the
 service. The log contains the hook's stdout and stderr.
 
-Failed or interrupted stop hooks require an explicit retry. Before retrying,
-check the log and account for any changes the hook already made. To retry a
-failed stop hook for `stack`, run `rundevrun down stack --retry-hooks`. The retry
-uses the command saved at startup.
+For a failed or interrupted stop hook, check the log and account for any changes
+the hook already made. Then run `rundevrun down stack --retry-hooks` to retry it.
