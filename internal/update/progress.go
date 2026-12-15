@@ -23,23 +23,22 @@ func startProgress(out io.Writer, latest string) func() {
 		return func() {}
 	}
 
-	const frames = "|/-\\"
+	frames := [...]string{"|", "/", "-", "\\"}
 	colors := [...]string{"36", "32", "33", "35", "34"}
 	color := terminal.ColorEnabled(out)
-	fmt.Fprintf(out, "%s %s", terminal.Symbol(frames[:1], colors[0], color), message)
+	fmt.Fprintf(out, "%s %s", terminal.Symbol(frames[0], colors[0], color), message)
 
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
-		frame, shade := 0, 0
-		for {
+		for tick := 1; ; tick++ {
 			select {
 			case <-ticker.C:
-				frame = (frame + 1) % len(frames)
-				shade = (shade + 1) % len(colors)
-				fmt.Fprint(out, "\r", terminal.Symbol(frames[frame:frame+1], colors[shade], color))
+				glyph := frames[tick%len(frames)]
+				shade := colors[tick%len(colors)]
+				fmt.Fprint(out, "\r", terminal.Symbol(glyph, shade, color))
 			case <-stop:
 				fmt.Fprint(out, "\r \n")
 				return
