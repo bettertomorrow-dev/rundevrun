@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/bettertomorrow-dev/rundevrun/internal/publication"
 	"github.com/bettertomorrow-dev/rundevrun/internal/runner"
-	"github.com/charmbracelet/x/term"
+	"github.com/bettertomorrow-dev/rundevrun/internal/terminal"
 )
 
 type scope struct {
@@ -105,7 +104,7 @@ func writeResult(out, errOut io.Writer, e envelope, asJSON bool) int {
 			if len(e.Steps) > 0 {
 				var details strings.Builder
 				e.Results = nil
-				writeSwitchResult(&details, e, colorEnabled(out))
+				writeSwitchResult(&details, e, terminal.ColorEnabled(out))
 				if _, err := io.WriteString(out, details.String()); err != nil {
 					fmt.Fprintln(errOut, "rundevrun: cannot write result:", err)
 					return 4
@@ -118,7 +117,7 @@ func writeResult(out, errOut io.Writer, e envelope, asJSON bool) int {
 			}
 		}
 		for _, err := range e.Errors {
-			if e.Command == "up" && err.Code == "USAGE" && len(err.Candidates) > 0 && colorEnabled(errOut) {
+			if e.Command == "up" && err.Code == "USAGE" && len(err.Candidates) > 0 && terminal.ColorEnabled(errOut) {
 				err.Message = upServiceChoiceMessage(err.Candidates, true)
 			}
 			if e.Command == "switch" && err.InstanceID != "" {
@@ -180,12 +179,6 @@ func serviceName(id string) string {
 	return id[strings.LastIndexByte(id, '/')+1:]
 }
 
-func colorEnabled(out io.Writer) bool {
-	_, noColor := os.LookupEnv("NO_COLOR")
-	terminal, ok := out.(interface{ Fd() uintptr })
-	return ok && !noColor && os.Getenv("TERM") != "dumb" && term.IsTerminal(terminal.Fd())
-}
-
 func lifecycleSymbol(status string, color bool) string {
 	symbol, code := "?", "33"
 	switch status {
@@ -198,29 +191,22 @@ func lifecycleSymbol(status string, color bool) string {
 	case "not_run":
 		symbol, code = "–", "90"
 	}
-	return terminalSymbol(symbol, code, color)
-}
-
-func terminalSymbol(symbol, code string, color bool) string {
-	if color {
-		return "\x1b[" + code + "m" + symbol + "\x1b[0m"
-	}
-	return symbol
+	return terminal.Symbol(symbol, code, color)
 }
 
 func upServiceChoiceMessage(services []string, color bool) string {
 	names := make([]string, len(services))
 	for i, service := range services {
-		names[i] = terminalSymbol(service, "36", color)
+		names[i] = terminal.Symbol(service, "36", color)
 	}
-	return fmt.Sprintf("Which services would you like to start?\nChoose from %s, or pass %s of these names to start them together.", strings.Join(names, ", "), terminalSymbol("all", "36", color))
+	return fmt.Sprintf("Which services would you like to start?\nChoose from %s, or pass %s of these names to start them together.", strings.Join(names, ", "), terminal.Symbol("all", "36", color))
 }
 
 func writeLifecycleTable(out io.Writer, e envelope) error {
 	if len(e.Results) == 0 {
 		return nil
 	}
-	color := colorEnabled(out)
+	color := terminal.ColorEnabled(out)
 	type row struct {
 		service, symbol string
 		urls            []string

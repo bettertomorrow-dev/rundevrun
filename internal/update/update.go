@@ -126,7 +126,9 @@ func ensure(ctx context.Context, base string, client *http.Client, cache, path, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	announce := func() { fmt.Fprintf(stderr, "rundevrun %s is available. Installing update...\n", latest) }
+	stopProgress := func() {}
+	announce := func() { stopProgress = startProgress(stderr, latest) }
+	defer func() { stopProgress() }()
 	if prefix != "" {
 		path = filepath.Join(prefix, "bin", name)
 		installed, _ := installedVersion(ctx, path, name)

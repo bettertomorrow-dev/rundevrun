@@ -66,7 +66,7 @@ func TestAutomaticArchiveUpdate(t *testing.T) {
 	if next != "" || err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("corrupt archive: next=%q, err=%v", next, err)
 	}
-	if got := progress.String(); got != "rundevrun 0.10.0 is available. Installing update...\n" {
+	if got := progress.String(); got != "Updating rundevrun to 0.10.0... Be patient.\n" {
 		t.Fatalf("install progress: %q", got)
 	}
 	for _, name := range binaries {
