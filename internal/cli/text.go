@@ -14,6 +14,7 @@ import (
 
 	"github.com/bettertomorrow-dev/rundevrun/internal/networking"
 	"github.com/bettertomorrow-dev/rundevrun/internal/runner"
+	"github.com/bettertomorrow-dev/rundevrun/internal/terminal"
 )
 
 func singleLine(value string) string {
@@ -72,9 +73,9 @@ func (e envelope) instanceLabel(id string) string {
 func textStatus(state string, color bool) string {
 	switch state {
 	case "ready", "running":
-		return terminalSymbol("●", "32", color)
+		return terminal.Symbol("●", "32", color)
 	case "starting", "restarting":
-		return terminalSymbol("○", "36", color)
+		return terminal.Symbol("○", "36", color)
 	case "failed", "unhealthy":
 		return lifecycleSymbol("failed", color)
 	case "stopped":
@@ -88,12 +89,12 @@ func writeTextResults(out io.Writer, e envelope) error {
 	var b strings.Builder
 	switch e.Command {
 	case "status", "services":
-		writeServiceList(&b, e, colorEnabled(out))
+		writeServiceList(&b, e, terminal.ColorEnabled(out))
 	case "projects", "register", "worktrees", "config check":
 		writeDiscovery(&b, e)
 	case "switch":
 		if !e.DryRun {
-			writeSwitchResult(&b, e, colorEnabled(out))
+			writeSwitchResult(&b, e, terminal.ColorEnabled(out))
 		}
 	default:
 		for _, item := range e.Results {
